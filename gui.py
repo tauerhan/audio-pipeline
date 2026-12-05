@@ -299,13 +299,13 @@ def create_app(config_file):
         with db() as con:
             if query and fts_query(query):
                 try:
-                    rows = con.execute("SELECT n.* FROM notes n JOIN notes_search f ON f.rowid=n.id WHERE notes_search MATCH ? ORDER BY rank LIMIT 500",
+                    rows = con.execute("SELECT n.id,n.path,n.source,n.title,n.disk_hash,n.updated FROM notes n JOIN notes_search f ON f.rowid=n.id WHERE notes_search MATCH ? ORDER BY rank LIMIT 500",
                                         (fts_query(query),)).fetchall()
                 except sqlite3.OperationalError:
-                    rows = con.execute("SELECT * FROM notes WHERE markdown LIKE ? OR title LIKE ? OR source LIKE ? ORDER BY updated DESC LIMIT 500",
+                    rows = con.execute("SELECT id,path,source,title,disk_hash,updated FROM notes WHERE markdown LIKE ? OR title LIKE ? OR source LIKE ? ORDER BY updated DESC LIMIT 500",
                                        ("%"+query+"%", "%"+query+"%", "%"+query+"%")).fetchall()
             else:
-                rows = con.execute("SELECT * FROM notes ORDER BY updated DESC LIMIT 500").fetchall()
+                rows = con.execute("SELECT id,path,source,title,disk_hash,updated FROM notes ORDER BY updated DESC LIMIT 500").fetchall()
         result = []
         for row in rows:
             item = dict(row)
