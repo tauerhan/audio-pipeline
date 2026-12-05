@@ -1,0 +1,405 @@
+import argparse
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from contextlib import contextmanager
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from pipeline import STATE_FILE, file_hash, find_audio_files, load_state, status_for_file
+from pipeline_config import ConfigError, load_config
+
+ROOT = Path(__file__).resolve().parent
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS notes(
+ id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, source TEXT, title TEXT NOT NULL,
+ markdown TEXT NOT NULL, disk_hash TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(
+ id TEXT PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL,
+ done INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+ current TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS items(
+ job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ n INTEGER NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+ log TEXT, PRIMARY KEY(job_id,n));
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_search USING fts5(title, source, markdown);
+"""
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def stamp():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+def inside(path, parent):
+    try:
+        Path(path).resolve().relative_to(Path(parent).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+def title_of(md, fallback):
+    body = md.split("---", 2)[-1] if md.startswith("---") else md
+    match = re.search(r"(?m)^#\s+(.+?)\s*$", body)
+    return match.group(1).strip() if match else fallback
+
+def source_of(md):
+    match = re.search(r'(?m)^source_file:\s*["\']?(.*?)["\']?\s*$', md)
+    return match.group(1).strip() if match else ""
+
+def fts_query(query):
+    words = re.findall(r"[\w-]+", query, flags=re.UNICODE)[:12]
+    return " AND ".join('"' + word + '"*' for word in words)
+
+def create_app(config_file):
+    cfg = load_config(config_file)
+    source_dir = Path(cfg["source_dir"]).resolve()
+    vault = Path(cfg["obsidian_dir"]).resolve()
+    notes_dir = vault / "transcripts"
+    dbfile = ROOT / "data" / "audio-pipeline.sqlite3"
+    dbfile.parent.mkdir(parents=True, exist_ok=True)
+    (dbfile.parent / "backups").mkdir(parents=True, exist_ok=True)
+    app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
+    app.config.update(CONFIG=str(Path(config_file).resolve()), SOURCE=source_dir,
+                      VAULT=vault, NOTES=notes_dir, DB=dbfile)
+    guard = threading.Lock()
+    worker_running = {"value": False}
+    worker_pids = set()
+
+    @contextmanager
+    def db():
+        con = sqlite3.connect(dbfile, timeout=30)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA busy_timeout=30000")
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    with db() as con:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SCHEMA)
+        con.execute("PRAGMA user_version=1")
+        con.execute("UPDATE jobs SET status='interrupted',updated=? WHERE status='running'", (stamp(),))
+
+    def external_worker():
+        try:
+            lines = subprocess.run(["ps", "-eo", "pid=,etime=,args="], capture_output=True,
+                                   text=True, timeout=3).stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        for line in lines:
+            m = re.match(r"\s*(\d+)\s+(\S+)\s+(.+)", line)
+            if not m:
+                continue
+            pid, elapsed, cmdline = int(m[1]), m[2], m[3]
+            if pid in worker_pids or pid == os.getpid():
+                continue
+            if ("worker.py" in cmdline and "/data/reprocess-" in cmdline) or "pipeline.py" in cmdline:
+                return {"pid": pid, "elapsed": elapsed}
+        return None
+
+    def index_note(path):
+        path = Path(path).resolve()
+        if not inside(path, notes_dir) or path.suffix.lower() != ".md" or not path.is_file():
+            return False
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        digest = sha(text)
+        title = title_of(text, path.stem)
+        source = source_of(text)
+        with db() as con:
+            row = con.execute("SELECT id FROM notes WHERE path=?", (str(path),)).fetchone()
+            if row:
+                note_id = row["id"]
+                con.execute("DELETE FROM notes_search WHERE rowid=?", (note_id,))
+                con.execute("UPDATE notes SET source=?,title=?,markdown=?,disk_hash=?,updated=? WHERE id=?",
+                            (source, title, text, digest, stamp(), note_id))
+            else:
+                note_id = con.execute(
+                    "INSERT INTO notes(path,source,title,markdown,disk_hash,updated) VALUES(?,?,?,?,?,?)",
+                    (str(path), source, title, text, digest, stamp())).lastrowid
+            con.execute("INSERT INTO notes_search(rowid,title,source,markdown) VALUES(?,?,?,?)",
+                        (note_id, title, source, text))
+        return True
+
+    def import_created_note(digest):
+        for path in notes_dir.glob("*.md"):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            if 'sha256: "' + digest + '"' in text:
+                return index_note(path)
+        return False
+
+    def start_worker():
+        with guard:
+            if worker_running["value"]:
+                return
+            worker_running["value"] = True
+        threading.Thread(target=work, daemon=True, name="audio-ui-queue").start()
+
+    def work():
+        try:
+            while True:
+                if external_worker():
+                    time.sleep(8)
+                    continue
+                with db() as con:
+                    row = con.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+                    if not row:
+                        return
+                    job_id = row["id"]
+                    con.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (stamp(), job_id))
+                while True:
+                    with db() as con:
+                        item = con.execute("SELECT n,source FROM items WHERE job_id=? AND status='queued' ORDER BY n LIMIT 1",
+                                           (job_id,)).fetchone()
+                        if not item:
+                            failed = con.execute("SELECT SUM(status='failed') FROM items WHERE job_id=?", (job_id,)).fetchone()[0] or 0
+                            con.execute("UPDATE jobs SET status=?,failed=?,current=NULL,updated=? WHERE id=?",
+                                        ("completed_with_errors" if failed else "completed", failed, stamp(), job_id))
+                            break
+                        path = Path(item["source"])
+                        con.execute("UPDATE items SET status='running' WHERE job_id=? AND n=?", (job_id, item["n"]))
+                        con.execute("UPDATE jobs SET current=?,updated=? WHERE id=?", (path.name, stamp(), job_id))
+                    ok, output = False, ""
+                    try:
+                        if not path.is_file() or not inside(path, source_dir):
+                            raise ValueError("Файл отсутствует или находится вне source_dir.")
+                        digest = file_hash(path)
+                        proc = subprocess.Popen(
+                            [sys.executable, str(ROOT / "pipeline.py"), "--config",
+                             app.config["CONFIG"], "--include", str(path)],
+                            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace", bufsize=1)
+                        worker_pids.add(proc.pid)
+                        lines = []
+                        for line in proc.stdout:
+                            lines.append(line.rstrip())
+                            if len(lines) > 50:
+                                lines.pop(0)
+                        code = proc.wait()
+                        worker_pids.discard(proc.pid)
+                        output = "\n".join(lines[-30:])
+                        ok = code == 0 and not any(line.lstrip().startswith("Ошибка:") for line in lines)
+                        if ok and not import_created_note(digest):
+                            ok, output = False, output + "\nНе найдена созданная заметка в Obsidian."
+                    except Exception as exc:
+                        output = type(exc).__name__ + ": " + str(exc)
+                    with db() as con:
+                        con.execute("UPDATE items SET status=?,log=? WHERE job_id=? AND n=?",
+                                    ("done" if ok else "failed", output[-12000:], job_id, item["n"]))
+                        con.execute("UPDATE jobs SET done=done+?,failed=failed+?,updated=? WHERE id=?",
+                                    (int(ok), int(not ok), stamp(), job_id))
+        finally:
+            with guard:
+                worker_running["value"] = False
+
+    @app.get("/")
+    def home():
+        return send_from_directory(ROOT / "static", "index.html")
+
+    @app.get("/static/<path:name>")
+    def static(name):
+        return send_from_directory(ROOT / "static", name)
+
+    @app.get("/api/overview")
+    def overview():
+        state = load_state(vault / STATE_FILE)
+        files = find_audio_files(source_dir, [x.lower() for x in cfg["audio_extensions"]])
+        counts = {"new": 0, "ok": 0, "error": 0}
+        for path in files:
+            status = status_for_file(path, state)
+            counts[status if status in counts else "new"] += 1
+        with db() as con:
+            note_count = con.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            job = con.execute("SELECT id,status,total,done,failed,current,created,updated FROM jobs ORDER BY created DESC LIMIT 1").fetchone()
+        return jsonify(profile={"model": cfg["model"], "language": cfg["language"],
+                                "device": cfg["transcription"]["device"],
+                                "compute": cfg["transcription"]["compute_type"],
+                                "vad": cfg["transcription"]["vad_filter"]},
+                       files=len(files), counts=counts, notes=note_count,
+                       external=external_worker(), job=dict(job) if job else None,
+                       source=source_dir.name, vault=vault.name)
+
+    @app.get("/api/files")
+    def files():
+        query = request.args.get("q", "").casefold()
+        filt = request.args.get("status", "all")
+        state = load_state(vault / STATE_FILE)
+        result = []
+        for path in find_audio_files(source_dir, [x.lower() for x in cfg["audio_extensions"]]):
+            status = status_for_file(path, state)
+            if filt != "all" and status != filt:
+                continue
+            if query and query not in path.name.casefold() and query not in str(path.parent).casefold():
+                continue
+            result.append({"path": str(path), "name": path.name, "folder": str(path.parent),
+                           "status": status, "size": path.stat().st_size})
+        result.sort(key=lambda x: (x["status"] != "new", x["name"].casefold()))
+        return jsonify(result[:500])
+
+    @app.post("/api/jobs")
+    def enqueue():
+        data = request.get_json(silent=True) or {}
+        paths = data.get("paths")
+        if not isinstance(paths, list) or not paths or len(paths) > 100:
+            return jsonify(error="Выберите от 1 до 100 аудиофайлов."), 400
+        if external_worker():
+            return jsonify(error="Уже работает пакетный обработчик. Дождитесь его завершения."), 409
+        state = load_state(vault / STATE_FILE)
+        valid = []
+        for value in paths:
+            path = Path(str(value)).resolve()
+            if (not inside(path, source_dir) or not path.is_file()
+                    or path.suffix.lower() not in [x.lower() for x in cfg["audio_extensions"]]):
+                return jsonify(error="Выбран файл вне source_dir или неизвестного формата."), 400
+            if status_for_file(path, state) == "ok":
+                return jsonify(error="Файл уже обработан: " + path.name), 409
+            if str(path) not in valid:
+                valid.append(str(path))
+        job_id, ts = uuid.uuid4().hex[:12], stamp()
+        with db() as con:
+            con.execute("INSERT INTO jobs(id,status,total,created,updated) VALUES(?,?,?,?,?)",
+                        (job_id, "queued", len(valid), ts, ts))
+            con.executemany("INSERT INTO items(job_id,n,source) VALUES(?,?,?)",
+                            [(job_id, n, p) for n, p in enumerate(valid)])
+        start_worker()
+        return jsonify(id=job_id, total=len(valid), status="queued"), 202
+
+    @app.get("/api/jobs")
+    def jobs():
+        with db() as con:
+            result = [dict(row) for row in con.execute("SELECT * FROM jobs ORDER BY created DESC LIMIT 30")]
+            for job in result:
+                job["items"] = [dict(row) for row in con.execute(
+                    "SELECT n,source,status,log FROM items WHERE job_id=? ORDER BY n", (job["id"],))]
+        return jsonify(jobs=result, external=external_worker())
+
+    @app.get("/api/notes")
+    def notes():
+        query, filt = request.args.get("q", ""), request.args.get("filter", "all")
+        with db() as con:
+            if query and fts_query(query):
+                try:
+                    rows = con.execute("SELECT n.* FROM notes n JOIN notes_search f ON f.rowid=n.id WHERE notes_search MATCH ? ORDER BY rank LIMIT 500",
+                                        (fts_query(query),)).fetchall()
+                except sqlite3.OperationalError:
+                    rows = con.execute("SELECT * FROM notes WHERE markdown LIKE ? OR title LIKE ? OR source LIKE ? ORDER BY updated DESC LIMIT 500",
+                                       ("%"+query+"%", "%"+query+"%", "%"+query+"%")).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM notes ORDER BY updated DESC LIMIT 500").fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            path = Path(item["path"])
+            disk_hash = sha(path.read_text(encoding="utf-8")) if path.is_file() else ""
+            item["external_change"] = bool(disk_hash and disk_hash != item["disk_hash"])
+            if filt == "changed" and not item["external_change"]:
+                continue
+            if filt == "has_audio" and not item["source"]:
+                continue
+            result.append(item)
+        return jsonify(result[:300])
+
+    @app.post("/api/library/import")
+    def import_library():
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        return jsonify(imported=sum(index_note(p) for p in notes_dir.glob("*.md")))
+
+    @app.post("/api/notes/<int:note_id>/refresh")
+    def refresh_note(note_id):
+        with db() as con:
+            row = con.execute("SELECT path FROM notes WHERE id=?", (note_id,)).fetchone()
+        if not row:
+            abort(404)
+        if not index_note(row["path"]):
+            return jsonify(error="Не удалось перечитать заметку из Obsidian."), 409
+        return get_note(note_id)
+
+    @app.get("/api/notes/<int:note_id>")
+    def get_note(note_id):
+        with db() as con:
+            row = con.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone()
+        if not row:
+            abort(404)
+        return jsonify(dict(row))
+
+    @app.put("/api/notes/<int:note_id>")
+    def save_note(note_id):
+        data = request.get_json(silent=True) or {}
+        text, expected = data.get("markdown"), data.get("expected_hash")
+        if not isinstance(text, str) or not isinstance(expected, str):
+            return jsonify(error="Не передан текст или контрольная версия."), 400
+        if len(text.encode("utf-8")) > 2 * 1024 * 1024:
+            return jsonify(error="Заметка больше 2 МБ."), 413
+        with db() as con:
+            row = con.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone()
+            if not row:
+                abort(404)
+            path = Path(row["path"]).resolve()
+            if not inside(path, notes_dir):
+                return jsonify(error="Путь заметки вне transcripts."), 400
+            disk_hash = sha(path.read_text(encoding="utf-8")) if path.is_file() else ""
+            if disk_hash != expected:
+                return jsonify(error="Заметка изменена вне интерфейса. Перезагрузите её перед сохранением."), 409
+            temp = path.with_name(path.name + ".ui.tmp")
+            temp.write_text(text, encoding="utf-8")
+            os.replace(temp, path)
+            digest, title = sha(text), title_of(text, path.stem)
+            con.execute("UPDATE notes SET title=?,markdown=?,disk_hash=?,updated=? WHERE id=?",
+                        (title, text, digest, stamp(), note_id))
+            con.execute("DELETE FROM notes_search WHERE rowid=?", (note_id,))
+            con.execute("INSERT INTO notes_search(rowid,title,source,markdown) VALUES(?,?,?,?)",
+                        (note_id, title, row["source"], text))
+        return jsonify(saved=True, hash=digest)
+
+    @app.get("/api/audio/<int:note_id>")
+    def audio(note_id):
+        with db() as con:
+            row = con.execute("SELECT source FROM notes WHERE id=?", (note_id,)).fetchone()
+        if not row or not row["source"]:
+            abort(404)
+        path = Path(row["source"]).resolve()
+        if not inside(path, source_dir) or not path.is_file():
+            abort(404)
+        return send_file(path, conditional=True)
+
+    @app.post("/api/backup")
+    def backup():
+        target = dbfile.parent / "backups" / ("audio-pipeline-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".sqlite3")
+        with db() as source, sqlite3.connect(target) as dest:
+            source.backup(dest)
+        return jsonify(file=target.name)
+
+    return app
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Локальный интерфейс Audio Pipeline")
+    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    try:
+        app = create_app(args.config)
+    except (ConfigError, OSError, RuntimeError) as error:
+        parser.error(str(error))
+    print("Audio Pipeline: http://127.0.0.1:" + str(args.port) + " (локальный доступ)")
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
