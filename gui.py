@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -13,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
-from pipeline import STATE_FILE, file_hash, find_audio_files, load_state, status_for_file
+from pipeline import STATE_FILE, file_hash, find_audio_files, hash_from_filename, load_state, status_for_file
 from pipeline_config import ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parent
@@ -148,6 +149,85 @@ def create_app(config_file):
                 return index_note(path)
         return False
 
+    def current_external_queues():
+        state_files = sorted(
+            (ROOT / "data").glob("reprocess-*/state.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        active_runs, finished_runs = [], []
+        accepted = {"running", "prepared", "completed",
+                    "completed_with_errors", "completed_with_manual_review"}
+        for state_path in state_files:
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                manifest = json.loads(
+                    state_path.with_name("manifest.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                continue
+            status = state.get("status", "unknown")
+            if status not in accepted:
+                continue
+            record = (state_path, state, manifest)
+            if status.startswith("completed"):
+                finished_runs.append(record)
+            else:
+                active_runs.append(record)
+
+        runs = active_runs[:5] if active_runs else finished_runs[:1]
+        with db() as con:
+            note_paths = {
+                str(Path(row["path"]).resolve()): row["id"]
+                for row in con.execute("SELECT id,path FROM notes")
+            }
+
+        result = []
+        for state_path, state, manifest in runs:
+            completed = set(state.get("completed", []))
+            failures = state.get("failed", {})
+            if not isinstance(failures, dict):
+                failures = {}
+            current = state.get("current")
+            items = []
+            for entry in manifest.get("notes", []):
+                note_path = str(entry.get("note", ""))
+                normalized = str(Path(note_path).resolve()) if note_path else ""
+                if note_path in completed:
+                    item_status = "completed"
+                elif note_path in failures:
+                    item_status = "failed"
+                elif note_path == current:
+                    item_status = "current"
+                else:
+                    item_status = "pending"
+                items.append({
+                    "name": Path(note_path).name if note_path else "Без имени",
+                    "source_name": Path(str(entry.get("source", ""))).name,
+                    "status": item_status,
+                    "note_id": note_paths.get(normalized),
+                    "sequence": entry.get("sequence"),
+                })
+
+            selected = int(state.get("selected", manifest.get("count", len(items))) or len(items))
+            result.append({
+                "id": state_path.parent.name,
+                "external": True,
+                "status": state.get("status", "unknown"),
+                "preset": state.get("preset") or manifest.get("preset", ""),
+                "selected": selected,
+                "completed": len(completed),
+                "transcribed": len(state.get("transcribed", [])),
+                "empty": len(state.get("empty_transcript", [])),
+                "failed": len(failures),
+                "pending": max(0, selected - len(completed) - len(failures)),
+                "current": Path(current).name if current else None,
+                "current_status": state.get("current_status", ""),
+                "updated": state.get("last_updated", ""),
+                "items": items,
+            })
+        return result
+
     def start_worker():
         with guard:
             if worker_running["value"]:
@@ -231,12 +311,19 @@ def create_app(config_file):
         with db() as con:
             note_count = con.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
             job = con.execute("SELECT id,status,total,done,failed,current,created,updated FROM jobs ORDER BY created DESC LIMIT 1").fetchone()
+        external = external_worker()
+        queue_summaries = current_external_queues()
+        if external or queue_summaries:
+            external = external or {}
+            external["queues"] = [{"id": q["id"], "status": q["status"],
+                                   "completed": q["completed"], "selected": q["selected"],
+                                   "current": q["current"]} for q in queue_summaries]
         return jsonify(profile={"model": cfg["model"], "language": cfg["language"],
                                 "device": cfg["transcription"]["device"],
                                 "compute": cfg["transcription"]["compute_type"],
                                 "vad": cfg["transcription"]["vad_filter"]},
                        files=len(files), counts=counts, notes=note_count,
-                       external=external_worker(), job=dict(job) if job else None,
+                       external=external, job=dict(job) if job else None,
                        source=source_dir.name, vault=vault.name)
 
     @app.get("/api/files")
@@ -244,6 +331,15 @@ def create_app(config_file):
         query = request.args.get("q", "").casefold()
         filt = request.args.get("status", "all")
         state = load_state(vault / STATE_FILE)
+        with db() as con:
+            note_rows = con.execute("SELECT id,path,source,markdown FROM notes").fetchall()
+        note_by_source, note_by_hash = {}, {}
+        for note in note_rows:
+            if note["source"]:
+                note_by_source[str(Path(note["source"]).resolve())] = note["id"]
+            digest_match = re.search(r'(?m)^sha256:\s*"?([a-fA-F0-9]{8,64})', note["markdown"])
+            if digest_match:
+                note_by_hash[digest_match.group(1).lower()[:8]] = note["id"]
         result = []
         for path in find_audio_files(source_dir, [x.lower() for x in cfg["audio_extensions"]]):
             status = status_for_file(path, state)
@@ -251,8 +347,13 @@ def create_app(config_file):
                 continue
             if query and query not in path.name.casefold() and query not in str(path.parent).casefold():
                 continue
+            note_id = note_by_source.get(str(path.resolve()))
+            if note_id is None:
+                short_hash = hash_from_filename(path)
+                if short_hash:
+                    note_id = note_by_hash.get(short_hash)
             result.append({"path": str(path), "name": path.name, "folder": str(path.parent),
-                           "status": status, "size": path.stat().st_size})
+                           "status": status, "size": path.stat().st_size, "note_id": note_id})
         result.sort(key=lambda x: (x["status"] != "new", x["name"].casefold()))
         return jsonify(result[:500])
 
@@ -291,7 +392,8 @@ def create_app(config_file):
             for job in result:
                 job["items"] = [dict(row) for row in con.execute(
                     "SELECT n,source,status,log FROM items WHERE job_id=? ORDER BY n", (job["id"],))]
-        return jsonify(jobs=result, external=external_worker())
+        return jsonify(jobs=result, external=external_worker(),
+                       external_queues=current_external_queues())
 
     @app.get("/api/notes")
     def notes():
