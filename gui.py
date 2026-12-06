@@ -88,7 +88,8 @@ def fts_query(query):
 
 def create_app(config_file):
     cfg = load_config(config_file)
-    source_dir = Path(cfg["source_dir"]).resolve()
+    source_dirs = [Path(value).resolve() for value in cfg["source_dirs"]]
+    source_dir = source_dirs[0]
     vault = Path(cfg["obsidian_dir"]).resolve()
     notes_dir = vault / "transcripts"
     dbfile = ROOT / "data" / "audio-pipeline.sqlite3"
@@ -104,6 +105,16 @@ def create_app(config_file):
     upload_guard = threading.Lock()
     worker_running = {"value": False}
     worker_pids = set()
+
+    def all_audio_files():
+        extensions = [x.lower() for x in cfg["audio_extensions"]]
+        return sorted({path for root in source_dirs for path in find_audio_files(root, extensions)},
+                      key=lambda path: str(path).casefold())
+
+    def source_for_path(path):
+        resolved = Path(path).resolve()
+        return next(((index, root) for index, root in enumerate(source_dirs)
+                     if inside(resolved, root)), (None, None))
 
     @contextmanager
     def db():
@@ -318,8 +329,8 @@ def create_app(config_file):
                         con.execute("UPDATE jobs SET current=?,updated=? WHERE id=?", (path.name, stamp(), job_id))
                     ok, output = False, ""
                     try:
-                        if not path.is_file() or not inside(path, source_dir):
-                            raise ValueError("Файл отсутствует или находится вне source_dir.")
+                        if not path.is_file() or source_for_path(path)[0] is None:
+                            raise ValueError("Файл отсутствует или находится вне настроенных источников аудио.")
                         digest = file_hash(path)
                         proc = subprocess.Popen(
                             [sys.executable, str(ROOT / "pipeline.py"), "--config",
@@ -357,10 +368,15 @@ def create_app(config_file):
     def static(name):
         return send_from_directory(ROOT / "static", name)
 
+    @app.get("/api/sources")
+    def sources():
+        return jsonify([{"id": i, "label": root.name or str(root), "path": str(root)}
+                        for i, root in enumerate(source_dirs)])
+
     @app.get("/api/overview")
     def overview():
         state = load_state(vault / STATE_FILE)
-        files = find_audio_files(source_dir, [x.lower() for x in cfg["audio_extensions"]])
+        files = all_audio_files()
         counts = {"new": 0, "ok": 0, "error": 0}
         for path in files:
             status = status_for_file(path, state)
@@ -381,13 +397,26 @@ def create_app(config_file):
                                 "vad": cfg["transcription"]["vad_filter"]},
                        files=len(files), counts=counts, notes=note_count,
                        external=external, job=dict(job) if job else None,
-                       source=source_dir.name, vault=vault.name)
+                       source=(source_dir.name if len(source_dirs) == 1 else str(len(source_dirs)) + " корней"),
+                       sources=[{"id": i, "label": root.name or str(root), "path": str(root)}
+                                for i, root in enumerate(source_dirs)],
+                       vault=vault.name)
 
     @app.get("/api/files")
     def files():
         query = request.args.get("q", "").casefold()
         filt = request.args.get("status", "all")
         sort = request.args.get("sort", "recorded_desc")
+        source_filter = request.args.get("source", "all")
+        if source_filter != "all":
+            try:
+                selected_source = int(source_filter)
+            except ValueError:
+                return jsonify(error="Неизвестный источник аудио."), 400
+            if selected_source < 0 or selected_source >= len(source_dirs):
+                return jsonify(error="Неизвестный источник аудио."), 400
+        else:
+            selected_source = None
         state = load_state(vault / STATE_FILE)
         with db() as con:
             note_rows = con.execute("SELECT id,path,source,markdown FROM notes").fetchall()
@@ -400,24 +429,29 @@ def create_app(config_file):
             if digest_match:
                 note_by_hash[digest_match.group(1).lower()[:8]] = note["id"]
         result = []
-        for path in find_audio_files(source_dir, [x.lower() for x in cfg["audio_extensions"]]):
-            status = status_for_file(path, state)
-            if filt != "all" and status != filt:
+        extensions = [x.lower() for x in cfg["audio_extensions"]]
+        for source_id, root in enumerate(source_dirs):
+            if selected_source is not None and source_id != selected_source:
                 continue
-            if query and query not in path.name.casefold() and query not in str(path.parent).casefold():
-                continue
-            note_id = note_by_source.get(str(path.resolve()))
-            if note_id is None:
-                short_hash = hash_from_filename(path)
-                if short_hash:
-                    note_id = note_by_hash.get(short_hash)
-            if note_id in note_details:
-                recorded_date, date_source = recording_date(*note_details[note_id])
-            else:
-                recorded_date, date_source = recording_date("", path)
-            result.append({"path": str(path), "name": path.name, "folder": str(path.parent),
-                           "status": status, "size": path.stat().st_size, "note_id": note_id,
-                           "recorded_date": recorded_date, "date_source": date_source})
+            for path in find_audio_files(root, extensions):
+                status = status_for_file(path, state)
+                if filt != "all" and status != filt:
+                    continue
+                if query and query not in path.name.casefold() and query not in str(path.parent).casefold():
+                    continue
+                note_id = note_by_source.get(str(path.resolve()))
+                if note_id is None:
+                    short_hash = hash_from_filename(path)
+                    if short_hash:
+                        note_id = note_by_hash.get(short_hash)
+                if note_id in note_details:
+                    recorded_date, date_source = recording_date(*note_details[note_id])
+                else:
+                    recorded_date, date_source = recording_date("", path)
+                result.append({"path": str(path), "name": path.name, "folder": str(path.parent),
+                               "status": status, "size": path.stat().st_size, "note_id": note_id,
+                               "recorded_date": recorded_date, "date_source": date_source,
+                               "source_id": source_id, "source_label": root.name or str(root), "source_root": str(root)})
         if sort == "recorded_asc":
             result.sort(key=lambda x: (x["recorded_date"] is None, x["recorded_date"] or "", x["name"].casefold()))
         elif sort == "name_asc":
@@ -436,6 +470,14 @@ def create_app(config_file):
     def import_audio():
         uploaded = request.files.get("file")
         raw_path = request.form.get("relative_path", "").replace("\\", "/")
+        source_value = request.form.get("source_id", "0")
+        try:
+            source_id = int(source_value)
+        except ValueError:
+            return jsonify(error="Выберите источник для загрузки."), 400
+        if source_id < 0 or source_id >= len(source_dirs):
+            return jsonify(error="Выбранный источник не настроен."), 400
+        upload_root = source_dirs[source_id]
         if not uploaded or not uploaded.filename or not raw_path:
             return jsonify(error="Выберите аудиофайл или папку."), 400
         parts = raw_path.split("/")
@@ -446,14 +488,14 @@ def create_app(config_file):
         if Path(parts[-1]).suffix.lower() not in {x.lower() for x in cfg["audio_extensions"]}:
             return jsonify(error="Этот формат не поддерживается настройками проекта."), 415
 
-        destination_dir = source_dir.joinpath(*parts[:-1])
+        destination_dir = upload_root.joinpath(*parts[:-1])
         try:
-            if not inside(destination_dir, source_dir):
-                return jsonify(error="Папка назначения выходит за пределы source_dir."), 400
+            if not inside(destination_dir, upload_root):
+                return jsonify(error="Папка назначения выходит за пределы выбранного источника."), 400
             destination_dir.mkdir(parents=True, exist_ok=True)
             destination_dir = destination_dir.resolve()
-            if not inside(destination_dir, source_dir):
-                return jsonify(error="Папка назначения выходит за пределы source_dir."), 400
+            if not inside(destination_dir, upload_root):
+                return jsonify(error="Папка назначения выходит за пределы выбранного источника."), 400
         except OSError as exc:
             return jsonify(error="Не удалось открыть папку аудио: " + str(exc)), 500
 
@@ -461,7 +503,7 @@ def create_app(config_file):
         try:
             with upload_guard:
                 expected_size = request.content_length or 0
-                if shutil.disk_usage(source_dir).free < expected_size + reserve_free_bytes:
+                if shutil.disk_usage(upload_root).free < expected_size + reserve_free_bytes:
                     return jsonify(error="Недостаточно места: загрузка должна оставить не менее 2 ГБ свободного пространства."), 507
                 if shutil.disk_usage(tempfile.gettempdir()).free < expected_size + reserve_free_bytes:
                     return jsonify(error="Недостаточно места во временной папке системы для загрузки."), 507
@@ -479,7 +521,7 @@ def create_app(config_file):
                         if size > max_upload_bytes:
                             return jsonify(error="Загрузка превышает лимит 8 ГБ на файл."), 413
                         if size - last_space_check >= 64 * 1024 * 1024:
-                            if shutil.disk_usage(source_dir).free < reserve_free_bytes:
+                            if shutil.disk_usage(upload_root).free < reserve_free_bytes:
                                 return jsonify(error="Загрузка остановлена, чтобы оставить 2 ГБ свободного места."), 507
                             last_space_check = size
                         digest.update(chunk)
@@ -493,7 +535,7 @@ def create_app(config_file):
                 if existing and existing.is_file() and not existing.is_symlink():
                     if file_hash(existing) == digest.hexdigest():
                         return jsonify(imported=False, duplicate=True,
-                                       path=str(existing.relative_to(source_dir)), size=size), 200
+                                       path=str(existing.relative_to(upload_root)), size=size), 200
                 target = original
                 if existing:
                     number = 2
@@ -504,7 +546,7 @@ def create_app(config_file):
                 os.replace(temp_path, target)
                 temp_path = None
                 return jsonify(imported=True, duplicate=False,
-                               path=str(target.relative_to(source_dir)), size=size), 201
+                               path=str(target.relative_to(upload_root)), size=size), 201
         except OSError as exc:
             return jsonify(error="Не удалось сохранить аудио: " + str(exc)), 500
         finally:
@@ -526,9 +568,9 @@ def create_app(config_file):
         valid = []
         for value in paths:
             path = Path(str(value)).resolve()
-            if (not inside(path, source_dir) or not path.is_file()
+            if (source_for_path(path)[0] is None or not path.is_file()
                     or path.suffix.lower() not in [x.lower() for x in cfg["audio_extensions"]]):
-                return jsonify(error="Выбран файл вне source_dir или неизвестного формата."), 400
+                return jsonify(error="Выбран файл вне настроенных источников аудио или неизвестного формата."), 400
             if status_for_file(path, state) == "ok":
                 return jsonify(error="Файл уже обработан: " + path.name), 409
             if str(path) not in valid:
@@ -649,7 +691,7 @@ def create_app(config_file):
         if not row or not row["source"]:
             abort(404)
         path = Path(row["source"]).resolve()
-        if not inside(path, source_dir) or not path.is_file():
+        if source_for_path(path)[0] is None or not path.is_file():
             abort(404)
         return send_file(path, conditional=True)
 

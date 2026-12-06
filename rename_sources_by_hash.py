@@ -111,37 +111,27 @@ def yandex_relative(path: Path) -> str:
     return str(path)
 
 
-def find_source_by_hash(source_dir: Path, wanted_sha: str, extensions: list[str]) -> Path | None:
+def find_source_by_hash(source_dirs: list[Path] | Path, wanted_sha: str, extensions: list[str]) -> Path | None:
+    if isinstance(source_dirs, Path):
+        source_dirs = [source_dirs]
     short_sha = wanted_sha[:8].lower()
 
-    # Сначала быстро ищем по hash в имени
-    for p in source_dir.rglob("*"):
-        if not p.is_file():
-            continue
+    for source_dir in source_dirs:
+        for path in source_dir.rglob("*"):
+            if path.is_file() and path.suffix.lower() in extensions and short_sha in path.name.lower():
+                return path
 
-        if p.suffix.lower() not in extensions:
-            continue
-
-        if short_sha in p.name.lower():
-            return p
-
-    # Потом медленно считаем sha256
-    for p in source_dir.rglob("*"):
-        if not p.is_file():
-            continue
-
-        if p.suffix.lower() not in extensions:
-            continue
-
-        try:
-            if sha256_file(p) == wanted_sha:
-                return p
-        except Exception:
-            continue
+    for source_dir in source_dirs:
+        for path in source_dir.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in extensions:
+                continue
+            try:
+                if sha256_file(path) == wanted_sha:
+                    return path
+            except Exception:
+                continue
 
     return None
-
-
 def clean_title(metadata: dict, md_path: Path) -> str:
     title = metadata.get("title") or md_path.stem
 
@@ -176,7 +166,7 @@ def rename_source(source: Path, metadata: dict, md_path: Path) -> Path:
 def main():
     cfg = load_config()
 
-    source_dir = Path(cfg["source_dir"])
+    source_dirs = [Path(value) for value in cfg["source_dirs"]]
     obsidian_dir = Path(cfg["obsidian_dir"])
     transcripts_dir = obsidian_dir / "transcripts"
 
@@ -209,7 +199,7 @@ def main():
         if current_source.exists():
             source = current_source
         else:
-            source = find_source_by_hash(source_dir, sha, extensions)
+            source = find_source_by_hash(source_dirs, sha, extensions)
 
         if not source:
             missing += 1

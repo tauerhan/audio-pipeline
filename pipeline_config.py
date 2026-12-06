@@ -10,10 +10,22 @@ class ConfigError(ValueError):
 def validate_config(config):
     if not isinstance(config, dict):
         raise ConfigError("Конфигурация должна быть YAML-словарём")
-    for name in ("source_dir", "obsidian_dir", "model", "language"):
+    source_dirs = config.get("source_dirs")
+    if source_dirs is None:
+        source_dir = config.get("source_dir")
+        if not isinstance(source_dir, str) or not source_dir.strip():
+            raise ConfigError("Нужно задать source_dir или список source_dirs")
+        source_dirs = [source_dir]
+    if (not isinstance(source_dirs, list) or not source_dirs
+            or not all(isinstance(item, str) and item.strip() for item in source_dirs)):
+        raise ConfigError("source_dirs должен быть непустым списком путей")
+    if any(chr(0) in item for item in source_dirs):
+        raise ConfigError("Пути source_dirs содержат недопустимый нулевой символ")
+    config["source_dirs"] = source_dirs
+    for name in ("obsidian_dir", "model", "language"):
         if not isinstance(config.get(name), str) or not config[name].strip():
             raise ConfigError(f"Нужно непустое строковое поле {name}")
-        if "\0" in config[name]:
+        if chr(0) in config[name]:
             raise ConfigError(f"Поле {name} содержит недопустимый нулевой символ")
     if config["language"] != "ru":
         raise ConfigError("Для этого проекта language должен быть ru")
@@ -78,15 +90,28 @@ def load_config(config_path="config.yaml", *, check_paths=True):
     except (OSError, UnicodeError) as error:
         raise ConfigError(f"Не удалось прочитать конфигурацию: {path}") from error
     validate_config(config)
-    for name in ("source_dir", "obsidian_dir"):
-        directory = Path(config[name]).expanduser()
+    source_paths = []
+    for value in config["source_dirs"]:
+        directory = Path(value).expanduser()
         if not directory.is_absolute():
             directory = path.parent / directory
-        config[name] = str(directory.resolve())
+        resolved = directory.resolve()
+        if resolved not in source_paths:
+            source_paths.append(resolved)
+    for index, source in enumerate(source_paths):
+        for other in source_paths[index + 1:]:
+            if source in other.parents or other in source.parents:
+                raise ConfigError(f"Корни source_dirs не должны вложенно пересекаться: {source} и {other}")
+    config["source_dirs"] = [str(source) for source in source_paths]
+    config["source_dir"] = config["source_dirs"][0]
+    output_path = Path(config["obsidian_dir"]).expanduser()
+    if not output_path.is_absolute():
+        output_path = path.parent / output_path
+    config["obsidian_dir"] = str(output_path.resolve())
     if check_paths:
-        source = Path(config["source_dir"])
-        if not source.is_dir():
-            raise ConfigError(f"Папка source_dir не существует или не является каталогом: {source}")
+        for source in source_paths:
+            if not source.is_dir():
+                raise ConfigError(f"Папка source_dirs не существует или не является каталогом: {source}")
         output = Path(config["obsidian_dir"])
         for directory in (output, output / "transcripts", output / "processed_audio"):
             for candidate in (directory, *directory.parents):
