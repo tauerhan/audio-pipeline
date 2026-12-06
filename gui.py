@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sqlite3
+import shutil
+import tempfile
 import subprocess
 import sys
 import threading
@@ -93,10 +95,13 @@ def create_app(config_file):
     dbfile.parent.mkdir(parents=True, exist_ok=True)
     (dbfile.parent / "backups").mkdir(parents=True, exist_ok=True)
     app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
+    max_upload_bytes = 8 * 1024 ** 3
+    reserve_free_bytes = 2 * 1024 ** 3
+    app.config["MAX_CONTENT_LENGTH"] = max_upload_bytes + 16 * 1024 * 1024
     app.config.update(CONFIG=str(Path(config_file).resolve()), SOURCE=source_dir,
                       VAULT=vault, NOTES=notes_dir, DB=dbfile)
     guard = threading.Lock()
+    upload_guard = threading.Lock()
     worker_running = {"value": False}
     worker_pids = set()
 
@@ -422,6 +427,92 @@ def create_app(config_file):
         else:
             result.sort(key=lambda x: (x["recorded_date"] is not None, x["recorded_date"] or ""), reverse=True)
         return jsonify(result[:500])
+
+    @app.errorhandler(413)
+    def upload_too_large(_error):
+        return jsonify(error="Загрузка превышает лимит 8 ГБ на файл."), 413
+
+    @app.post("/api/import-audio")
+    def import_audio():
+        uploaded = request.files.get("file")
+        raw_path = request.form.get("relative_path", "").replace("\\", "/")
+        if not uploaded or not uploaded.filename or not raw_path:
+            return jsonify(error="Выберите аудиофайл или папку."), 400
+        parts = raw_path.split("/")
+        if (raw_path.startswith("/") or any(part in ("", ".", "..") for part in parts)
+                or any(":" in part or re.search(r'[<>:"|?*\x00-\x1f]', part) or part.endswith((" ", "."))
+                       for part in parts)):
+            return jsonify(error="В пути есть недопустимые компоненты."), 400
+        if Path(parts[-1]).suffix.lower() not in {x.lower() for x in cfg["audio_extensions"]}:
+            return jsonify(error="Этот формат не поддерживается настройками проекта."), 415
+
+        destination_dir = source_dir.joinpath(*parts[:-1])
+        try:
+            if not inside(destination_dir, source_dir):
+                return jsonify(error="Папка назначения выходит за пределы source_dir."), 400
+            destination_dir.mkdir(parents=True, exist_ok=True)
+            destination_dir = destination_dir.resolve()
+            if not inside(destination_dir, source_dir):
+                return jsonify(error="Папка назначения выходит за пределы source_dir."), 400
+        except OSError as exc:
+            return jsonify(error="Не удалось открыть папку аудио: " + str(exc)), 500
+
+        temp_path = None
+        try:
+            with upload_guard:
+                expected_size = request.content_length or 0
+                if shutil.disk_usage(source_dir).free < expected_size + reserve_free_bytes:
+                    return jsonify(error="Недостаточно места: загрузка должна оставить не менее 2 ГБ свободного пространства."), 507
+                if shutil.disk_usage(tempfile.gettempdir()).free < expected_size + reserve_free_bytes:
+                    return jsonify(error="Недостаточно места во временной папке системы для загрузки."), 507
+                digest = hashlib.sha256()
+                size = 0
+                last_space_check = 0
+                with tempfile.NamedTemporaryFile(prefix=".audio-upload-", suffix=".part",
+                                                 dir=destination_dir, delete=False) as temp:
+                    temp_path = Path(temp.name)
+                    while True:
+                        chunk = uploaded.stream.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_upload_bytes:
+                            return jsonify(error="Загрузка превышает лимит 8 ГБ на файл."), 413
+                        if size - last_space_check >= 64 * 1024 * 1024:
+                            if shutil.disk_usage(source_dir).free < reserve_free_bytes:
+                                return jsonify(error="Загрузка остановлена, чтобы оставить 2 ГБ свободного места."), 507
+                            last_space_check = size
+                        digest.update(chunk)
+                        temp.write(chunk)
+                if size == 0:
+                    return jsonify(error="Файл пустой."), 400
+
+                original = destination_dir / parts[-1]
+                existing = next((entry for entry in destination_dir.iterdir()
+                                 if entry.name.casefold() == original.name.casefold()), None)
+                if existing and existing.is_file() and not existing.is_symlink():
+                    if file_hash(existing) == digest.hexdigest():
+                        return jsonify(imported=False, duplicate=True,
+                                       path=str(existing.relative_to(source_dir)), size=size), 200
+                target = original
+                if existing:
+                    number = 2
+                    while any(entry.name.casefold() == target.name.casefold()
+                              for entry in destination_dir.iterdir()):
+                        target = original.with_name(original.stem + " (" + str(number) + ")" + original.suffix)
+                        number += 1
+                os.replace(temp_path, target)
+                temp_path = None
+                return jsonify(imported=True, duplicate=False,
+                               path=str(target.relative_to(source_dir)), size=size), 201
+        except OSError as exc:
+            return jsonify(error="Не удалось сохранить аудио: " + str(exc)), 500
+        finally:
+            if temp_path and temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
 
     @app.post("/api/jobs")
     def enqueue():
