@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes(
  id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, source TEXT, title TEXT NOT NULL,
- markdown TEXT NOT NULL, disk_hash TEXT NOT NULL, updated TEXT NOT NULL);
+ markdown TEXT NOT NULL, disk_hash TEXT NOT NULL, updated TEXT NOT NULL, recorded_date TEXT);
 CREATE TABLE IF NOT EXISTS jobs(
  id TEXT PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL,
  done INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
@@ -54,6 +54,31 @@ def title_of(md, fallback):
 def source_of(md):
     match = re.search(r'(?m)^source_file:\s*["\']?(.*?)["\']?\s*$', md)
     return match.group(1).strip() if match else ""
+
+
+def recording_date(markdown, path):
+    path = Path(path)
+    frontmatter = ""
+    if markdown.startswith("---"):
+        parts = markdown.split("---", 2)
+        if len(parts) == 3:
+            frontmatter = parts[1]
+    match = re.search(r"(?m)^date:\s*['\"]?(\d{4}-\d{2}-\d{2})", frontmatter)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y-%m-%d").date().isoformat(), "note"
+        except ValueError:
+            pass
+    match = re.search(r"(?<!\d)(20\d{2})[-_](\d{2})[-_](\d{2})(?!\d)", path.name)
+    if match:
+        try:
+            return datetime.strptime("-".join(match.groups()), "%Y-%m-%d").date().isoformat(), "filename"
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).date().isoformat(), "file_mtime"
+    except OSError:
+        return None, "unknown"
 
 def fts_query(query):
     words = re.findall(r"[\w-]+", query, flags=re.UNICODE)[:12]
@@ -93,7 +118,13 @@ def create_app(config_file):
     with db() as con:
         con.execute("PRAGMA journal_mode=WAL")
         con.executescript(SCHEMA)
-        con.execute("PRAGMA user_version=1")
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(notes)")}
+        if "recorded_date" not in columns:
+            con.execute("ALTER TABLE notes ADD COLUMN recorded_date TEXT")
+        for row in con.execute("SELECT id,path,markdown,recorded_date FROM notes WHERE recorded_date IS NULL").fetchall():
+            recorded_date, _ = recording_date(row["markdown"], row["path"])
+            con.execute("UPDATE notes SET recorded_date=? WHERE id=?", (recorded_date, row["id"]))
+        con.execute("PRAGMA user_version=2")
         con.execute("UPDATE jobs SET status='interrupted',updated=? WHERE status='running'", (stamp(),))
 
     def external_worker():
@@ -124,17 +155,18 @@ def create_app(config_file):
         digest = sha(text)
         title = title_of(text, path.stem)
         source = source_of(text)
+        recorded_date, _ = recording_date(text, path)
         with db() as con:
             row = con.execute("SELECT id FROM notes WHERE path=?", (str(path),)).fetchone()
             if row:
                 note_id = row["id"]
                 con.execute("DELETE FROM notes_search WHERE rowid=?", (note_id,))
-                con.execute("UPDATE notes SET source=?,title=?,markdown=?,disk_hash=?,updated=? WHERE id=?",
-                            (source, title, text, digest, stamp(), note_id))
+                con.execute("UPDATE notes SET source=?,title=?,markdown=?,disk_hash=?,updated=?,recorded_date=? WHERE id=?",
+                            (source, title, text, digest, stamp(), recorded_date, note_id))
             else:
                 note_id = con.execute(
-                    "INSERT INTO notes(path,source,title,markdown,disk_hash,updated) VALUES(?,?,?,?,?,?)",
-                    (str(path), source, title, text, digest, stamp())).lastrowid
+                    "INSERT INTO notes(path,source,title,markdown,disk_hash,updated,recorded_date) VALUES(?,?,?,?,?,?,?)",
+                    (str(path), source, title, text, digest, stamp(), recorded_date)).lastrowid
             con.execute("INSERT INTO notes_search(rowid,title,source,markdown) VALUES(?,?,?,?)",
                         (note_id, title, source, text))
         return True
@@ -350,11 +382,13 @@ def create_app(config_file):
     def files():
         query = request.args.get("q", "").casefold()
         filt = request.args.get("status", "all")
+        sort = request.args.get("sort", "recorded_desc")
         state = load_state(vault / STATE_FILE)
         with db() as con:
             note_rows = con.execute("SELECT id,path,source,markdown FROM notes").fetchall()
-        note_by_source, note_by_hash = {}, {}
+        note_by_source, note_by_hash, note_details = {}, {}, {}
         for note in note_rows:
+            note_details[note["id"]] = (note["markdown"], note["path"])
             if note["source"]:
                 note_by_source[str(Path(note["source"]).resolve())] = note["id"]
             digest_match = re.search(r'(?m)^sha256:\s*"?([a-fA-F0-9]{8,64})', note["markdown"])
@@ -372,9 +406,21 @@ def create_app(config_file):
                 short_hash = hash_from_filename(path)
                 if short_hash:
                     note_id = note_by_hash.get(short_hash)
+            if note_id in note_details:
+                recorded_date, date_source = recording_date(*note_details[note_id])
+            else:
+                recorded_date, date_source = recording_date("", path)
             result.append({"path": str(path), "name": path.name, "folder": str(path.parent),
-                           "status": status, "size": path.stat().st_size, "note_id": note_id})
-        result.sort(key=lambda x: (x["status"] != "new", x["name"].casefold()))
+                           "status": status, "size": path.stat().st_size, "note_id": note_id,
+                           "recorded_date": recorded_date, "date_source": date_source})
+        if sort == "recorded_asc":
+            result.sort(key=lambda x: (x["recorded_date"] is None, x["recorded_date"] or "", x["name"].casefold()))
+        elif sort == "name_asc":
+            result.sort(key=lambda x: x["name"].casefold())
+        elif sort == "name_desc":
+            result.sort(key=lambda x: x["name"].casefold(), reverse=True)
+        else:
+            result.sort(key=lambda x: (x["recorded_date"] is not None, x["recorded_date"] or ""), reverse=True)
         return jsonify(result[:500])
 
     @app.post("/api/jobs")
@@ -418,16 +464,17 @@ def create_app(config_file):
     @app.get("/api/notes")
     def notes():
         query, filt = request.args.get("q", ""), request.args.get("filter", "all")
+        sort = request.args.get("sort", "recorded_desc")
         with db() as con:
             if query and fts_query(query):
                 try:
-                    rows = con.execute("SELECT n.id,n.path,n.source,n.title,n.disk_hash,n.updated FROM notes n JOIN notes_search f ON f.rowid=n.id WHERE notes_search MATCH ? ORDER BY rank LIMIT 500",
+                    rows = con.execute("SELECT n.id,n.path,n.source,n.title,n.disk_hash,n.updated,n.recorded_date FROM notes n JOIN notes_search f ON f.rowid=n.id WHERE notes_search MATCH ?",
                                         (fts_query(query),)).fetchall()
                 except sqlite3.OperationalError:
-                    rows = con.execute("SELECT id,path,source,title,disk_hash,updated FROM notes WHERE markdown LIKE ? OR title LIKE ? OR source LIKE ? ORDER BY updated DESC LIMIT 500",
+                    rows = con.execute("SELECT id,path,source,title,disk_hash,updated,recorded_date FROM notes WHERE markdown LIKE ? OR title LIKE ? OR source LIKE ?",
                                        ("%"+query+"%", "%"+query+"%", "%"+query+"%")).fetchall()
             else:
-                rows = con.execute("SELECT id,path,source,title,disk_hash,updated FROM notes ORDER BY updated DESC LIMIT 500").fetchall()
+                rows = con.execute("SELECT id,path,source,title,disk_hash,updated,recorded_date FROM notes").fetchall()
         result = []
         for row in rows:
             item = dict(row)
@@ -439,7 +486,17 @@ def create_app(config_file):
             if filt == "has_audio" and not item["source"]:
                 continue
             result.append(item)
-        return jsonify(result[:300])
+        if sort == "recorded_asc":
+            result.sort(key=lambda x: (x["recorded_date"] is None, x["recorded_date"] or "", x["title"].casefold()))
+        elif sort == "title_asc":
+            result.sort(key=lambda x: x["title"].casefold())
+        elif sort == "title_desc":
+            result.sort(key=lambda x: x["title"].casefold(), reverse=True)
+        elif sort == "updated_desc":
+            result.sort(key=lambda x: x["updated"], reverse=True)
+        else:
+            result.sort(key=lambda x: (x["recorded_date"] is not None, x["recorded_date"] or ""), reverse=True)
+        return jsonify(result[:1000])
 
     @app.post("/api/library/import")
     def import_library():
@@ -486,8 +543,9 @@ def create_app(config_file):
             temp.write_text(text, encoding="utf-8")
             os.replace(temp, path)
             digest, title = sha(text), title_of(text, path.stem)
-            con.execute("UPDATE notes SET title=?,markdown=?,disk_hash=?,updated=? WHERE id=?",
-                        (title, text, digest, stamp(), note_id))
+            recorded_date, _ = recording_date(text, path)
+            con.execute("UPDATE notes SET title=?,markdown=?,disk_hash=?,updated=?,recorded_date=? WHERE id=?",
+                        (title, text, digest, stamp(), recorded_date, note_id))
             con.execute("DELETE FROM notes_search WHERE rowid=?", (note_id,))
             con.execute("INSERT INTO notes_search(rowid,title,source,markdown) VALUES(?,?,?,?)",
                         (note_id, title, row["source"], text))
