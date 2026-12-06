@@ -155,7 +155,14 @@ def create_app(config_file):
             key=lambda path: path.stat().st_mtime,
             reverse=True,
         )
-        active_runs, finished_runs = [], []
+        try:
+            process_lines = subprocess.run(
+                ["ps", "-eo", "args="], capture_output=True, text=True, timeout=3
+            ).stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired):
+            process_lines = []
+
+        running_runs, prepared_runs, stale_runs, finished_runs = [], [], [], []
         accepted = {"running", "prepared", "completed",
                     "completed_with_errors", "completed_with_manual_review"}
         for state_path in state_files:
@@ -169,13 +176,22 @@ def create_app(config_file):
             status = state.get("status", "unknown")
             if status not in accepted:
                 continue
-            record = (state_path, state, manifest)
+            worker_marker = str(Path("data") / state_path.parent.name / "worker.py")
+            worker_active = any(worker_marker in line for line in process_lines)
+            record = (state_path, state, manifest, worker_active)
             if status.startswith("completed"):
                 finished_runs.append(record)
+            elif status == "prepared":
+                prepared_runs.append(record)
+            elif worker_active:
+                running_runs.append(record)
             else:
-                active_runs.append(record)
+                stale_runs.append(record)
 
-        runs = active_runs[:5] if active_runs else finished_runs[:1]
+        runs = (running_runs[:5] + prepared_runs[:3] + stale_runs[:2])
+        if not runs:
+            runs = finished_runs[:1]
+
         with db() as con:
             note_paths = {
                 str(Path(row["path"]).resolve()): row["id"]
@@ -183,7 +199,9 @@ def create_app(config_file):
             }
 
         result = []
-        for state_path, state, manifest in runs:
+        for state_path, state, manifest, worker_active in runs:
+            raw_status = state.get("status", "unknown")
+            display_status = "stale" if raw_status == "running" and not worker_active else raw_status
             completed = set(state.get("completed", []))
             failures = state.get("failed", {})
             if not isinstance(failures, dict):
@@ -197,7 +215,7 @@ def create_app(config_file):
                     item_status = "completed"
                 elif note_path in failures:
                     item_status = "failed"
-                elif note_path == current:
+                elif note_path == current and worker_active:
                     item_status = "current"
                 else:
                     item_status = "pending"
@@ -213,7 +231,9 @@ def create_app(config_file):
             result.append({
                 "id": state_path.parent.name,
                 "external": True,
-                "status": state.get("status", "unknown"),
+                "status": display_status,
+                "state_status": raw_status,
+                "worker_active": worker_active,
                 "preset": state.get("preset") or manifest.get("preset", ""),
                 "selected": selected,
                 "completed": len(completed),
@@ -221,8 +241,8 @@ def create_app(config_file):
                 "empty": len(state.get("empty_transcript", [])),
                 "failed": len(failures),
                 "pending": max(0, selected - len(completed) - len(failures)),
-                "current": Path(current).name if current else None,
-                "current_status": state.get("current_status", ""),
+                "current": Path(current).name if current and worker_active else None,
+                "current_status": state.get("current_status", "") if worker_active else "",
                 "updated": state.get("last_updated", ""),
                 "items": items,
             })
