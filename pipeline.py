@@ -571,7 +571,7 @@ def main():
     except (ConfigError, OSError, RuntimeError) as error:
         parser.error(str(error))
 
-    source_dir = Path(cfg["source_dir"])
+    source_dirs = [Path(value) for value in cfg["source_dirs"]]
     obsidian_dir = Path(cfg["obsidian_dir"])
 
     processed_audio_dir = obsidian_dir / "processed_audio"
@@ -585,9 +585,10 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(f"Не удалось прочитать состояние: {error}")
 
-    audio_files = find_audio_files(
-        source_dir,
-        [e.lower() for e in cfg["audio_extensions"]],
+    extensions = [e.lower() for e in cfg["audio_extensions"]]
+    audio_files = sorted(
+        {path for source in source_dirs for path in find_audio_files(source, extensions)},
+        key=lambda path: str(path).casefold(),
     )
 
     audio_files = filter_files(

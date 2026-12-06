@@ -1,4 +1,6 @@
-source_dir: "./data/inbox"
+source_dirs:
+  - "./data/inbox"
+  # - "/path/to/another/audio-root"
 obsidian_dir: "./data/vault/Audio"
 
 model: "large-v3"
@@ -23,9 +25,9 @@ convert:
 transcription:
   device: "cpu"
   compute_type: "float32"
-  vad_filter: true
-  condition_on_previous_text: true
-  initial_prompt: "Русская речь. Экспедиция, поездка, разговор, интервью. Возможен шум машины, ветер, дорога, музыка."
+  vad_filter: false
+  condition_on_previous_text: false
+  initial_prompt: null
   prompt_reset_on_temperature: 0.5
   hotwords: []
 

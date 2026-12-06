@@ -37,37 +37,27 @@ def yandex_relative(path: Path):
     return str(path)
 
 
-def find_source_by_hash(source_dir: Path, wanted_sha: str, extensions: list[str]) -> Path | None:
+def find_source_by_hash(source_dirs: list[Path] | Path, wanted_sha: str, extensions: list[str]) -> Path | None:
+    if isinstance(source_dirs, Path):
+        source_dirs = [source_dirs]
     short_sha = wanted_sha[:8].lower()
 
-    # Быстрый поиск по hash в имени
-    for p in source_dir.rglob("*"):
-        if not p.is_file():
-            continue
+    for source_dir in source_dirs:
+        for path in source_dir.rglob("*"):
+            if path.is_file() and path.suffix.lower() in extensions and short_sha in path.name.lower():
+                return path
 
-        if p.suffix.lower() not in extensions:
-            continue
-
-        if short_sha in p.name.lower():
-            return p
-
-    # Медленный поиск по полному hash
-    for p in source_dir.rglob("*"):
-        if not p.is_file():
-            continue
-
-        if p.suffix.lower() not in extensions:
-            continue
-
-        try:
-            if sha256_file(p) == wanted_sha:
-                return p
-        except Exception:
-            continue
+    for source_dir in source_dirs:
+        for path in source_dir.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in extensions:
+                continue
+            try:
+                if sha256_file(path) == wanted_sha:
+                    return path
+            except Exception:
+                continue
 
     return None
-
-
 def read_note(path: Path):
     raw = path.read_text(encoding="utf-8")
 
@@ -223,7 +213,7 @@ def is_failed(metadata: dict):
 def main():
     cfg = load_config()
 
-    source_dir = Path(cfg["source_dir"])
+    source_dirs = [Path(value) for value in cfg["source_dirs"]]
     obsidian_dir = Path(cfg["obsidian_dir"])
 
     extensions = [e.lower() for e in cfg["audio_extensions"]]
@@ -268,7 +258,7 @@ def main():
             sha = str(metadata.get("sha256", "")).strip()
 
             source = find_source_by_hash(
-                source_dir,
+                source_dirs,
                 sha,
                 extensions,
             )
