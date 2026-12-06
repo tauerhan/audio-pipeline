@@ -107,6 +107,7 @@ def create_app(config_file):
                       VAULT=vault, NOTES=notes_dir, DB=dbfile)
     guard = threading.Lock()
     upload_guard = threading.Lock()
+    reprocess_start_guard = threading.Lock()
     worker_running = {"value": False}
     worker_pids = set()
 
@@ -260,7 +261,12 @@ def create_app(config_file):
             if status not in accepted:
                 continue
             worker_marker = str(Path("data") / state_path.parent.name / "worker.py")
-            worker_active = any(worker_marker in line for line in process_lines)
+            generic_worker = str(Path("scripts") / "reprocess_batch_worker.py")
+            run_marker = str(Path("data") / state_path.parent.name)
+            worker_active = any(
+                worker_marker in line or (generic_worker in line and run_marker in line)
+                for line in process_lines
+            )
             record = (state_path, state, manifest, worker_active)
             if status.startswith("completed"):
                 finished_runs.append(record)
@@ -688,6 +694,57 @@ def create_app(config_file):
                     "SELECT n,source,status,log FROM items WHERE job_id=? ORDER BY n", (job["id"],))]
         return jsonify(jobs=result, external=external_worker(),
                        external_queues=current_external_queues())
+
+    @app.post("/api/reprocess-runs/<run_id>/start")
+    def start_prepared_reprocess(run_id):
+        if not re.fullmatch(r"reprocess-[A-Za-z0-9_-]+", run_id):
+            return jsonify(error="Некорректный идентификатор партии."), 400
+        run_dir = (ROOT / "data" / run_id).resolve()
+        if run_dir.parent != (ROOT / "data").resolve():
+            return jsonify(error="Папка партии находится вне data."), 400
+        worker_script = ROOT / "scripts" / "reprocess_batch_worker.py"
+        state_path = run_dir / "state.json"
+        manifest_path = run_dir / "manifest.json"
+        with reprocess_start_guard:
+            if external_worker():
+                return jsonify(error="Другой пакетный обработчик уже работает."), 409
+            with db() as con:
+                own_active = con.execute(
+                    "SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1"
+                ).fetchone()
+            if own_active:
+                return jsonify(error="Сначала дождитесь завершения очереди Audio Studio."), 409
+            if not worker_script.is_file() or not state_path.is_file() or not manifest_path.is_file():
+                return jsonify(error="Не найдена подготовленная партия или сценарий запуска."), 404
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return jsonify(error="Не удалось прочитать состояние или manifest партии."), 409
+            if state.get("status") != "prepared":
+                return jsonify(error="Запуск доступен только для партии со статусом prepared."), 409
+            entries = manifest.get("notes")
+            if (not isinstance(entries, list) or not entries
+                    or len(entries) != state.get("selected")
+                    or len(entries) != manifest.get("count")):
+                return jsonify(error="Manifest и состояние партии не совпадают."), 409
+            backup_dir = run_dir / "note-backups-before-reprocess"
+            if not backup_dir.is_dir() or any(not (backup_dir / Path(item.get("note", "")).name).is_file()
+                                              for item in entries):
+                return jsonify(error="В партии отсутствуют резервные копии некоторых заметок."), 409
+            run_log = run_dir / "run.log"
+            try:
+                with run_log.open("ab") as log:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-u", str(worker_script), "--run-dir", str(run_dir)],
+                        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
+                        stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+                pid_tmp = run_dir / "pid.tmp"
+                pid_tmp.write_text(str(proc.pid) + "\n", encoding="ascii")
+                os.replace(pid_tmp, run_dir / "pid")
+            except OSError as exc:
+                return jsonify(error="Не удалось запустить обработчик: " + str(exc)), 500
+        return jsonify(id=run_id, pid=proc.pid, selected=len(entries), status="starting"), 202
 
     @app.get("/api/notes")
     def notes():
