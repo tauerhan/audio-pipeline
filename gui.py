@@ -17,7 +17,7 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from pipeline import STATE_FILE, file_hash, find_audio_files, hash_from_filename, load_state, status_for_file
-from pipeline_config import ConfigError, load_config
+from pipeline_config import ConfigError, load_config, source_registry_path
 
 ROOT = Path(__file__).resolve().parent
 SCHEMA = """
@@ -90,6 +90,10 @@ def create_app(config_file):
     cfg = load_config(config_file)
     source_dirs = [Path(value).resolve() for value in cfg["source_dirs"]]
     source_dir = source_dirs[0]
+    configured_source_dirs = {Path(value).resolve() for value in cfg.get("configured_source_dirs", cfg["source_dirs"])}
+    managed_source_dirs = {Path(value).resolve() for value in cfg.get("managed_source_dirs", [])}
+    source_registry = source_registry_path(config_file)
+    sources_guard = threading.RLock()
     vault = Path(cfg["obsidian_dir"]).resolve()
     notes_dir = vault / "transcripts"
     dbfile = ROOT / "data" / "audio-pipeline.sqlite3"
@@ -106,15 +110,46 @@ def create_app(config_file):
     worker_running = {"value": False}
     worker_pids = set()
 
+    def source_snapshot():
+        with sources_guard:
+            return list(source_dirs), set(managed_source_dirs)
+
     def all_audio_files():
+        roots, _ = source_snapshot()
         extensions = [x.lower() for x in cfg["audio_extensions"]]
-        return sorted({path for root in source_dirs for path in find_audio_files(root, extensions)},
+        return sorted({path for root in roots for path in find_audio_files(root, extensions)},
                       key=lambda path: str(path).casefold())
 
     def source_for_path(path):
         resolved = Path(path).resolve()
-        return next(((index, root) for index, root in enumerate(source_dirs)
+        roots, _ = source_snapshot()
+        return next(((index, root) for index, root in enumerate(roots)
                      if inside(resolved, root)), (None, None))
+
+    def source_rows():
+        roots, managed = source_snapshot()
+        return [{"id": i, "label": root.name or str(root), "path": str(root),
+                 "managed": root in managed} for i, root in enumerate(roots)]
+
+    def source_changes_blocked():
+        if external_worker() or upload_guard.locked():
+            return True
+        with db() as con:
+            return con.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone() is not None
+
+    def save_managed_sources(paths):
+        source_registry.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=".audio-sources-", suffix=".tmp", dir=source_registry.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as temp:
+                json.dump([str(path) for path in paths], temp, ensure_ascii=False, indent=2)
+                temp.write("\n")
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_name, source_registry)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
 
     @contextmanager
     def db():
@@ -370,13 +405,72 @@ def create_app(config_file):
 
     @app.get("/api/sources")
     def sources():
-        return jsonify([{"id": i, "label": root.name or str(root), "path": str(root)}
-                        for i, root in enumerate(source_dirs)])
+        return jsonify(source_rows())
+
+    @app.post("/api/sources")
+    def add_source():
+        data = request.get_json(silent=True) or {}
+        raw_path = data.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return jsonify(error="Укажите полный путь к папке на Ubuntu-сервере."), 400
+        candidate = Path(raw_path.strip()).expanduser()
+        if not candidate.is_absolute():
+            return jsonify(error="Нужен абсолютный путь, например /mnt/audio/recordings."), 400
+        try:
+            candidate = candidate.resolve(strict=True)
+        except OSError:
+            return jsonify(error="Папка не найдена или недоступна на Ubuntu-сервере."), 400
+        if (not candidate.is_dir() or candidate == Path(candidate.anchor)
+                or not os.access(candidate, os.R_OK | os.W_OK | os.X_OK)):
+            return jsonify(error="Папка должна быть доступна для чтения и записи пользователю Audio Pipeline."), 400
+        with sources_guard:
+            if source_changes_blocked():
+                return jsonify(error="Источники нельзя менять во время обработки или загрузки аудио."), 409
+            if candidate in source_dirs:
+                return jsonify(error="Эта папка уже добавлена."), 409
+            if any(candidate in root.parents or root in candidate.parents for root in source_dirs):
+                return jsonify(error="Источники не должны быть вложены друг в друга."), 400
+            updated = sorted((*managed_source_dirs, candidate), key=lambda path: str(path).casefold())
+            try:
+                save_managed_sources(updated)
+            except OSError as exc:
+                return jsonify(error="Не удалось сохранить список источников: " + str(exc)), 500
+            managed_source_dirs.clear()
+            managed_source_dirs.update(updated)
+            source_dirs[:] = sorted((*configured_source_dirs, *managed_source_dirs), key=lambda path: (path not in configured_source_dirs, str(path).casefold()))
+            cfg["source_dirs"] = [str(path) for path in source_dirs]
+            cfg["source_dir"] = str(source_dirs[0])
+            app.config["SOURCE"] = source_dirs[0]
+        return jsonify(sources=source_rows()), 201
+
+    @app.delete("/api/sources/<int:source_id>")
+    def remove_source(source_id):
+        with sources_guard:
+            if source_changes_blocked():
+                return jsonify(error="Источники нельзя менять во время обработки или загрузки аудио."), 409
+            if source_id < 0 or source_id >= len(source_dirs):
+                return jsonify(error="Источник не найден."), 404
+            candidate = source_dirs[source_id]
+            if candidate not in managed_source_dirs:
+                return jsonify(error="Источник из config.yaml нельзя удалить через интерфейс."), 403
+            updated = managed_source_dirs - {candidate}
+            try:
+                save_managed_sources(sorted(updated, key=lambda path: str(path).casefold()))
+            except OSError as exc:
+                return jsonify(error="Не удалось сохранить список источников: " + str(exc)), 500
+            managed_source_dirs.clear()
+            managed_source_dirs.update(updated)
+            source_dirs[:] = sorted((*configured_source_dirs, *managed_source_dirs), key=lambda path: (path not in configured_source_dirs, str(path).casefold()))
+            cfg["source_dirs"] = [str(path) for path in source_dirs]
+            cfg["source_dir"] = str(source_dirs[0])
+            app.config["SOURCE"] = source_dirs[0]
+        return jsonify(sources=source_rows())
 
     @app.get("/api/overview")
     def overview():
         state = load_state(vault / STATE_FILE)
         files = all_audio_files()
+        roots = source_rows()
         counts = {"new": 0, "ok": 0, "error": 0}
         for path in files:
             status = status_for_file(path, state)
@@ -397,9 +491,8 @@ def create_app(config_file):
                                 "vad": cfg["transcription"]["vad_filter"]},
                        files=len(files), counts=counts, notes=note_count,
                        external=external, job=dict(job) if job else None,
-                       source=(source_dir.name if len(source_dirs) == 1 else str(len(source_dirs)) + " корней"),
-                       sources=[{"id": i, "label": root.name or str(root), "path": str(root)}
-                                for i, root in enumerate(source_dirs)],
+                       source=(roots[0]["label"] if len(roots) == 1 else str(len(roots)) + " корней"),
+                       sources=roots,
                        vault=vault.name)
 
     @app.get("/api/files")
@@ -408,12 +501,13 @@ def create_app(config_file):
         filt = request.args.get("status", "all")
         sort = request.args.get("sort", "recorded_desc")
         source_filter = request.args.get("source", "all")
+        roots, _ = source_snapshot()
         if source_filter != "all":
             try:
                 selected_source = int(source_filter)
             except ValueError:
                 return jsonify(error="Неизвестный источник аудио."), 400
-            if selected_source < 0 or selected_source >= len(source_dirs):
+            if selected_source < 0 or selected_source >= len(roots):
                 return jsonify(error="Неизвестный источник аудио."), 400
         else:
             selected_source = None
@@ -430,7 +524,7 @@ def create_app(config_file):
                 note_by_hash[digest_match.group(1).lower()[:8]] = note["id"]
         result = []
         extensions = [x.lower() for x in cfg["audio_extensions"]]
-        for source_id, root in enumerate(source_dirs):
+        for source_id, root in enumerate(roots):
             if selected_source is not None and source_id != selected_source:
                 continue
             for path in find_audio_files(root, extensions):
@@ -475,9 +569,10 @@ def create_app(config_file):
             source_id = int(source_value)
         except ValueError:
             return jsonify(error="Выберите источник для загрузки."), 400
-        if source_id < 0 or source_id >= len(source_dirs):
+        roots, _ = source_snapshot()
+        if source_id < 0 or source_id >= len(roots):
             return jsonify(error="Выбранный источник не настроен."), 400
-        upload_root = source_dirs[source_id]
+        upload_root = roots[source_id]
         if not uploaded or not uploaded.filename or not raw_path:
             return jsonify(error="Выберите аудиофайл или папку."), 400
         parts = raw_path.split("/")

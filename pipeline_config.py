@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import yaml
@@ -5,6 +6,11 @@ import yaml
 
 class ConfigError(ValueError):
     pass
+
+
+def source_registry_path(config_path):
+    path = Path(config_path).expanduser().resolve()
+    return path.parent / "data" / "audio-sources.json"
 
 
 def validate_config(config):
@@ -90,18 +96,40 @@ def load_config(config_path="config.yaml", *, check_paths=True):
     except (OSError, UnicodeError) as error:
         raise ConfigError(f"Не удалось прочитать конфигурацию: {path}") from error
     validate_config(config)
-    source_paths = []
-    for value in config["source_dirs"]:
-        directory = Path(value).expanduser()
-        if not directory.is_absolute():
-            directory = path.parent / directory
-        resolved = directory.resolve()
-        if resolved not in source_paths:
-            source_paths.append(resolved)
+    configured_values = list(config["source_dirs"])
+    registry = source_registry_path(path)
+    managed_values = []
+    if registry.exists():
+        try:
+            managed_values = json.loads(registry.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ConfigError(f"Некорректный список UI-источников: {registry}") from error
+        if (not isinstance(managed_values, list)
+                or not all(isinstance(item, str) and item.strip() for item in managed_values)):
+            raise ConfigError(f"Некорректный список UI-источников: {registry}")
+
+    def resolve_values(values):
+        resolved_values = []
+        for value in values:
+            directory = Path(value).expanduser()
+            if not directory.is_absolute():
+                directory = path.parent / directory
+            resolved = directory.resolve()
+            if resolved not in resolved_values:
+                resolved_values.append(resolved)
+        return resolved_values
+
+    configured_paths = resolve_values(configured_values)
+    managed_paths = resolve_values(managed_values)
+    if any(source in configured_paths for source in managed_paths):
+        raise ConfigError("UI-источник уже задан в source_dirs конфигурации")
+    source_paths = configured_paths + managed_paths
     for index, source in enumerate(source_paths):
         for other in source_paths[index + 1:]:
             if source in other.parents or other in source.parents:
                 raise ConfigError(f"Корни source_dirs не должны вложенно пересекаться: {source} и {other}")
+    config["configured_source_dirs"] = [str(source) for source in configured_paths]
+    config["managed_source_dirs"] = [str(source) for source in managed_paths]
     config["source_dirs"] = [str(source) for source in source_paths]
     config["source_dir"] = config["source_dirs"][0]
     output_path = Path(config["obsidian_dir"]).expanduser()

@@ -24,6 +24,7 @@
 .markdown-preview hr{border:0;border-top:1px solid #304047;margin:20px 0}
 .queue-items{margin-top:10px}.queue-item{border-top:1px solid #26353b;padding:9px 5px;color:#8da19b;font-size:12px}.audio-note-link{padding:0;border:0;background:transparent;text-align:left;color:#c9f1d8;font-weight:700}
 .audio-note-link:hover{text-decoration:underline}
+.source-list{display:grid;gap:8px;margin:12px 0}.source-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 13px;border:1px solid #26373c;border-radius:12px;background:#10191e}.source-path{min-width:0;overflow-wrap:anywhere;color:#dce7e1;font-size:12px}.source-kind{display:inline-block;margin-left:8px;color:#8da19b;font-size:10px}.source-add{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.source-add input{flex:1;min-width:240px;background:#121c21;border:1px solid var(--line);color:var(--text);border-radius:11px;padding:11px 13px}.source-remove{padding:7px 10px;color:#f1a49a}
 
 .audio-dock{position:fixed;left:244px;right:0;bottom:0;z-index:20;background:rgba(15,24,29,.96);backdrop-filter:blur(16px);border-top:1px solid #385148;box-shadow:0 -12px 38px #0007}
 .audio-dock[hidden]{display:none}
@@ -74,6 +75,10 @@
   </div>
   <div class="card" style="margin-top:15px"><div class="section-head"><div><h2>Хранилища</h2><p>Библиотека и Obsidian связаны через локальное приложение.</p></div></div>
     <div class="grid two"><div class="profile-row"><span>Источник аудио</span><b id="source-name">—</b></div><div class="profile-row"><span>Хранилище Obsidian</span><b id="vault-name">—</b></div></div>
+    <div class="profile-list"><b>Корневые папки аудио</b><div id="source-list" class="source-list"><div class="footnote">Загрузка списка…</div></div>
+      <div class="source-add"><input id="source-path" type="text" placeholder="Абсолютный путь на Ubuntu, например /mnt/audio/archive"><button class="btn primary" id="add-source">Добавить папку</button></div>
+      <p class="footnote" id="source-state">Путь должен существовать на сервере и быть доступен для чтения и записи. Источник из config.yaml нельзя удалить здесь. Список меняется после завершения очереди.</p>
+    </div>
   </div>
 </section>
 <section class="view" id="view-audio">
